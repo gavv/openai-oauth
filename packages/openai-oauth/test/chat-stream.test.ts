@@ -10,7 +10,7 @@ vi.mock("ai", async (importOriginal) => {
 })
 
 import type { OpenAIOAuthProvider } from "@openai-oauth/ai-sdk"
-import { streamText } from "ai"
+import { APICallError, RetryError, streamText } from "ai"
 import { streamChatCompletions } from "../src/chat-stream.js"
 import type { ChatRequest } from "../src/types.js"
 
@@ -84,6 +84,36 @@ const usage = {
 	totalTokens: 30,
 	reasoningTokens: 4,
 	cachedInputTokens: 3,
+}
+
+const usageLimitError = () =>
+	new RetryError({
+		message:
+			"Failed after 3 attempts. Last error: The usage limit has been reached",
+		reason: "maxRetriesExceeded",
+		errors: [
+			new APICallError({
+				message: "The usage limit has been reached",
+				url: "https://chatgpt.com/backend-api/codex/responses",
+				requestBodyValues: {},
+				statusCode: 429,
+				responseBody:
+					'{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":5220}}',
+				data: {
+					error: {
+						type: "usage_limit_reached",
+						message: "The usage limit has been reached",
+						resets_in_seconds: 5220,
+					},
+				},
+				isRetryable: true,
+			}),
+		],
+	})
+
+const textRequest: ChatRequest = {
+	model: "gpt-5.4",
+	messages: [{ role: "user", content: "hi" }],
 }
 
 describe("streamChatCompletions", () => {
@@ -284,5 +314,97 @@ describe("streamChatCompletions", () => {
 			offset: 0,
 			limit: 1000,
 		})
+	})
+
+	test("returns upstream error status when stream fails before any output", async () => {
+		mockedStreamText.mockReturnValue(
+			fakeFullStream([
+				{ type: "start" },
+				{ type: "error", error: usageLimitError() },
+			]),
+		)
+
+		const response = await streamChatCompletions(
+			textRequest,
+			dummyProvider,
+			dummyLogContext,
+		)
+
+		expect(response.status).toBe(429)
+		expect(response.headers.get("content-type")).toContain("application/json")
+		expect(await response.json()).toEqual({
+			error: {
+				type: "usage_limit_reached",
+				message: "The usage limit has been reached",
+				resets_in_seconds: 5220,
+			},
+		})
+	})
+
+	test("returns server error when stream fails before any output with unstructured error", async () => {
+		mockedStreamText.mockReturnValue(
+			fakeFullStream([
+				{ type: "start" },
+				{ type: "error", error: new Error("socket hang up") },
+			]),
+		)
+
+		const response = await streamChatCompletions(
+			textRequest,
+			dummyProvider,
+			dummyLogContext,
+		)
+
+		expect(response.status).toBe(500)
+		expect(await response.json()).toEqual({
+			error: {
+				type: "server_error",
+				message: "socket hang up",
+			},
+		})
+	})
+
+	test("reports error in-band when stream fails after output", async () => {
+		mockedStreamText.mockReturnValue(
+			fakeFullStream([
+				{ type: "start" },
+				{ type: "start-step" },
+				{ type: "text-delta", id: "txt_1", text: "Hel" },
+				{ type: "error", error: usageLimitError() },
+			]),
+		)
+
+		const response = await streamChatCompletions(
+			textRequest,
+			dummyProvider,
+			dummyLogContext,
+		)
+
+		expect(response.status).toBe(200)
+
+		const text = await response.text()
+		expect(text).not.toContain("[DONE]")
+
+		const chunks = text
+			.split("\n")
+			.filter((line) => line.startsWith("data: "))
+			.map((line) => JSON.parse(line.slice(6)))
+		expect(chunks).toContainEqual(
+			expect.objectContaining({
+				choices: [expect.objectContaining({ delta: { content: "Hel" } })],
+			}),
+		)
+		expect(chunks.at(-1)).toEqual({
+			error: {
+				type: "usage_limit_reached",
+				message: "The usage limit has been reached",
+				resets_in_seconds: 5220,
+			},
+		})
+		expect(chunks).not.toContainEqual(
+			expect.objectContaining({
+				choices: [expect.objectContaining({ finish_reason: "stop" })],
+			}),
+		)
 	})
 })

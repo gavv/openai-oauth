@@ -1,12 +1,18 @@
 import type { OpenAIOAuthProvider } from "@openai-oauth/ai-sdk"
-import { streamText } from "ai"
+import { APICallError, RetryError, streamText } from "ai"
 import {
 	createToolSet,
 	toModelMessages,
 	toToolChoice,
 } from "./chat-messages.js"
 import { emitRequestLog } from "./logging.js"
-import { mapFinishReason, sseHeaders, toUsage } from "./shared.js"
+import {
+	isRecord,
+	mapFinishReason,
+	sseHeaders,
+	toJsonResponse,
+	toUsage,
+} from "./shared.js"
 import type {
 	ChatRequest,
 	OpenAIOAuthServerLogEvent,
@@ -18,6 +24,69 @@ const encodeSse = (data: unknown): Uint8Array =>
 
 const encodeDone = (): Uint8Array =>
 	new TextEncoder().encode("data: [DONE]\n\n")
+
+type ChatStreamError = {
+	status: number
+	body: { error: Record<string, unknown> }
+}
+
+const toChatStreamError = (error: unknown): ChatStreamError => {
+	const cause = RetryError.isInstance(error) ? error.lastError : error
+	if (
+		APICallError.isInstance(cause) &&
+		cause.statusCode !== undefined &&
+		cause.statusCode >= 400 &&
+		cause.statusCode <= 599
+	) {
+		// Preserve the upstream error object (e.g. usage_limit_reached), so
+		// clients can tell why the request failed.
+		const upstream =
+			isRecord(cause.data) && isRecord(cause.data.error) ? cause.data.error : {}
+		return {
+			status: cause.statusCode,
+			body: {
+				error: {
+					type: "upstream_error",
+					...upstream,
+					message:
+						typeof upstream.message === "string"
+							? upstream.message
+							: cause.message,
+				},
+			},
+		}
+	}
+	return {
+		status: 500,
+		body: {
+			error: {
+				type: "server_error",
+				message:
+					cause instanceof Error
+						? cause.message
+						: "Streaming chat completion failed.",
+			},
+		},
+	}
+}
+
+const logChatStreamError = (
+	logger: ((event: OpenAIOAuthServerLogEvent) => void) | undefined,
+	requestId: string,
+	startedAt: number,
+	error: unknown,
+) => {
+	emitRequestLog(logger, {
+		type: "chat_error",
+		requestId,
+		path: "/v1/chat/completions",
+		durationMs: Date.now() - startedAt,
+		message:
+			error instanceof Error
+				? error.message
+				: "Streaming chat completion failed.",
+	})
+}
 
 const logChatStreamResult = (
 	logger: ((event: OpenAIOAuthServerLogEvent) => void) | undefined,
@@ -73,6 +142,40 @@ export const streamChatCompletions = async (
 		},
 	})
 
+	// Hold the response until the first real part arrives. If the upstream
+	// request fails before producing any output (e.g. HTTP 429), the client
+	// gets a proper error status instead of a 200 with a truncated stream.
+	const parts = result.fullStream[Symbol.asyncIterator]()
+	let first = await parts.next()
+	while (
+		!first.done &&
+		(first.value.type === "start" || first.value.type === "start-step")
+	) {
+		first = await parts.next()
+	}
+	if (!first.done && first.value.type === "error") {
+		logChatStreamError(
+			logContext.logger,
+			logContext.requestId,
+			logContext.startedAt,
+			first.value.error,
+		)
+		const { status, body } = toChatStreamError(first.value.error)
+		return toJsonResponse(body, status)
+	}
+	const remainingParts = async function* () {
+		if (!first.done) {
+			yield first.value
+		}
+		for (;;) {
+			const next = await parts.next()
+			if (next.done) {
+				return
+			}
+			yield next.value
+		}
+	}
+
 	const stream = new ReadableStream<Uint8Array>({
 		async start(controller) {
 			controller.enqueue(
@@ -87,7 +190,7 @@ export const streamChatCompletions = async (
 				}),
 			)
 
-			for await (const part of result.fullStream) {
+			for await (const part of remainingParts()) {
 				switch (part.type) {
 					case "text-delta":
 						controller.enqueue(
@@ -234,23 +337,16 @@ export const streamChatCompletions = async (
 						)
 						break
 					case "error":
-						emitRequestLog(logContext.logger, {
-							type: "chat_error",
-							requestId: logContext.requestId,
-							path: "/v1/chat/completions",
-							durationMs: Date.now() - logContext.startedAt,
-							message:
-								part.error instanceof Error
-									? part.error.message
-									: "Streaming chat completion failed.",
-						})
-						controller.error(
-							part.error instanceof Error
-								? part.error
-								: new Error("Streaming chat completion failed.", {
-										cause: part.error,
-									}),
+						logChatStreamError(
+							logContext.logger,
+							logContext.requestId,
+							logContext.startedAt,
+							part.error,
 						)
+						// The 200 status is already sent, so report the error
+						// in-band and end the stream without [DONE].
+						controller.enqueue(encodeSse(toChatStreamError(part.error).body))
+						controller.close()
 						return
 				}
 			}
