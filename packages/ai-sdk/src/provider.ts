@@ -1,5 +1,6 @@
 import { createOpenAI } from "@ai-sdk/openai"
 import {
+	APICallError,
 	type ImageModelV3,
 	type LanguageModelV3,
 	type LanguageModelV3Content,
@@ -58,6 +59,42 @@ const mergeProviderMetadata = (
 	return merged
 }
 
+// Codex reports an exhausted subscription quota as a retryable HTTP 429, but
+// the quota resets only after hours, so retrying just delays the error.
+const isUsageLimitError = (error: APICallError): boolean => {
+	const data = error.data
+	return (
+		typeof data === "object" &&
+		data !== null &&
+		"error" in data &&
+		typeof data.error === "object" &&
+		data.error !== null &&
+		"type" in data.error &&
+		data.error.type === "usage_limit_reached"
+	)
+}
+
+const withoutUsageLimitRetry = (error: unknown): unknown => {
+	if (
+		!APICallError.isInstance(error) ||
+		!error.isRetryable ||
+		!isUsageLimitError(error)
+	) {
+		return error
+	}
+	return new APICallError({
+		message: error.message,
+		url: error.url,
+		requestBodyValues: error.requestBodyValues,
+		statusCode: error.statusCode,
+		responseHeaders: error.responseHeaders,
+		responseBody: error.responseBody,
+		cause: error.cause,
+		isRetryable: false,
+		data: error.data,
+	})
+}
+
 class CodexResponsesLanguageModel implements LanguageModelV3 {
 	readonly specificationVersion = "v3" as const
 	readonly provider: string
@@ -70,16 +107,20 @@ class CodexResponsesLanguageModel implements LanguageModelV3 {
 		this.supportedUrls = model.supportedUrls
 	}
 
-	doStream(
+	async doStream(
 		options: Parameters<LanguageModelV3["doStream"]>[0],
-	): ReturnType<LanguageModelV3["doStream"]> {
-		return this.model.doStream(options)
+	): Promise<Awaited<ReturnType<LanguageModelV3["doStream"]>>> {
+		try {
+			return await this.model.doStream(options)
+		} catch (error) {
+			throw withoutUsageLimitRetry(error)
+		}
 	}
 
 	async doGenerate(
 		options: Parameters<LanguageModelV3["doGenerate"]>[0],
 	): Promise<Awaited<ReturnType<LanguageModelV3["doGenerate"]>>> {
-		const streamResult = await this.model.doStream(options)
+		const streamResult = await this.doStream(options)
 		const reader = streamResult.stream.getReader()
 
 		const content: Array<LanguageModelV3Content> = []

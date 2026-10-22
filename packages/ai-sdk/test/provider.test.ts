@@ -1,8 +1,74 @@
-import { generateImage, generateText } from "ai"
+import { APICallError, generateImage, generateText } from "ai"
 import { describe, expect, test, vi } from "vitest"
 import { createOpenAIOAuth } from "../src/index.js"
 
+const createRateLimitedOpenAIOAuth = (errorType: string) => {
+	const fetch = vi.fn(async (input: RequestInfo | URL) => {
+		const url = String(input)
+		if (url === "https://registry.npmjs.org/@openai/codex/latest") {
+			return Response.json({ version: "0.144.1" })
+		}
+		if (url.includes("/backend-api/codex/models?")) {
+			return Response.json({
+				models: [{ slug: "gpt-5.6-sol", visibility: "list" }],
+			})
+		}
+		if (url === "https://chatgpt.com/backend-api/codex/responses") {
+			return Response.json(
+				{ error: { type: errorType, message: "Limit reached" } },
+				{ status: 429, headers: { "retry-after-ms": "0" } },
+			)
+		}
+
+		throw new Error(`Unexpected request: ${url}`)
+	})
+	const openai = createOpenAIOAuth({
+		kind: "openai-oauth",
+		fetch,
+		getSession: async () => ({
+			accessToken: "access-token",
+			accountId: "acct-1",
+		}),
+	})
+	const responseCalls = () =>
+		fetch.mock.calls.filter(
+			([input]) =>
+				String(input) === "https://chatgpt.com/backend-api/codex/responses",
+		).length
+	return { openai, responseCalls }
+}
+
 describe("createOpenAIOAuth", () => {
+	test("does not retry when the usage limit is reached", async () => {
+		const { openai, responseCalls } = createRateLimitedOpenAIOAuth(
+			"usage_limit_reached",
+		)
+
+		const error = await generateText({
+			model: openai("gpt-5.6-sol"),
+			prompt: "hi",
+		}).catch((error: unknown) => error)
+
+		expect(APICallError.isInstance(error)).toBe(true)
+		expect(error).toMatchObject({ statusCode: 429, isRetryable: false })
+		expect(responseCalls()).toBe(1)
+	})
+
+	test("still retries other rate limit errors", async () => {
+		const { openai, responseCalls } = createRateLimitedOpenAIOAuth(
+			"rate_limit_exceeded",
+		)
+
+		await expect(
+			generateText({
+				model: openai("gpt-5.6-sol"),
+				prompt: "hi",
+				maxRetries: 1,
+			}),
+		).rejects.toThrow()
+		expect(responseCalls()).toBe(2)
+	})
+
 	test("uses request-bound OAuth credentials for generateText calls", async () => {
 		const fetch = vi.fn(async (input: RequestInfo | URL) => {
 			const url = String(input)
